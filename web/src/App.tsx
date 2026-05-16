@@ -1,5 +1,7 @@
 import { Route, Switch, Redirect } from 'wouter-preact';
 import { Menu } from 'lucide-preact';
+import { signal } from '@preact/signals';
+import { useEffect } from 'preact/hooks';
 import { Sidebar } from '@/components/Sidebar';
 import { CommandPalette } from '@/components/CommandPalette';
 import { ToastStack } from '@/components/ToastStack';
@@ -17,9 +19,46 @@ import { Voices } from '@/pages/Voices';
 import { Chat } from '@/pages/Chat';
 import { WarRoom } from '@/pages/WarRoom';
 import { AgentFiles } from '@/pages/AgentFiles';
+import { Login } from '@/pages/Login';
 import { DEFAULT_ROUTE } from '@/lib/routes';
+import { checkAuthStatus, dashboardToken, type AuthStatus } from '@/lib/api';
+
+const authState = signal<'loading' | 'authenticated' | 'login'>('loading');
 
 export function App() {
+  useEffect(() => {
+    // If we have a token in the URL, we're already authenticated via the
+    // legacy flow. Skip the auth check.
+    if (dashboardToken) {
+      authState.value = 'authenticated';
+      return;
+    }
+    // Otherwise check if we have a valid session cookie
+    checkAuthStatus().then((status: AuthStatus) => {
+      if (status.authenticated) {
+        authState.value = 'authenticated';
+      } else if (status.loginEnabled) {
+        authState.value = 'login';
+      } else {
+        // No login configured and no token - show dashboard anyway
+        // (matches previous behavior where missing token just 401s on API)
+        authState.value = 'authenticated';
+      }
+    });
+  }, []);
+
+  if (authState.value === 'loading') {
+    return (
+      <div class="flex items-center justify-center h-screen bg-[var(--color-bg)] text-[var(--color-muted)] text-sm">
+        Loading...
+      </div>
+    );
+  }
+
+  if (authState.value === 'login') {
+    return <Login onLogin={() => { authState.value = 'authenticated'; }} />;
+  }
+
   const open = sidebarOpen.value;
   return (
     <div class="flex h-screen h-[100dvh] bg-[var(--color-bg)] text-[var(--color-text)]">

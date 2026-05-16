@@ -5,7 +5,7 @@ import { serve } from '@hono/node-server';
 
 import fs from 'fs';
 import path from 'path';
-import { AGENT_ID, ALLOWED_CHAT_ID, DASHBOARD_PORT, DASHBOARD_TOKEN, DASHBOARD_URL, PROJECT_ROOT, STORE_DIR, WHATSAPP_ENABLED, SLACK_USER_TOKEN, CONTEXT_LIMIT, agentDefaultModel, CLAUDECLAW_CONFIG } from './config.js';
+import { AGENT_ID, ALLOWED_CHAT_ID, DASHBOARD_PORT, DASHBOARD_TOKEN, DASHBOARD_URL, DASHBOARD_USER, DASHBOARD_PASSWORD, PROJECT_ROOT, STORE_DIR, WHATSAPP_ENABLED, SLACK_USER_TOKEN, CONTEXT_LIMIT, agentDefaultModel, CLAUDECLAW_CONFIG } from './config.js';
 import crypto from 'crypto';
 import {
   getAllScheduledTasks,
@@ -162,6 +162,87 @@ const WARROOM_TEXT_ID_RE = /^wr_[a-z0-9_]{4,64}$/i;
 // Browser crypto.randomUUID() produces lowercase v4 UUIDs. Accept either case.
 const CLIENT_MSG_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
+// ── Session cookie auth ─────────────────────────────────────────────────────
+// When DASHBOARD_USER + DASHBOARD_PASSWORD are set, the dashboard supports
+// browser-based login. A successful POST /api/auth/login sets a signed cookie
+// so the user doesn't need to paste the raw token into every URL.
+
+const SESSION_COOKIE = 'claudeclaw.session';
+const SESSION_MAX_AGE = 7 * 24 * 60 * 60; // 7 days in seconds
+
+function sessionSecret(): string {
+  // Derive signing key from DASHBOARD_TOKEN (always required) so we don't
+  // need yet another env var. If token changes, all sessions invalidate.
+  return DASHBOARD_TOKEN || 'claudeclaw-fallback-secret';
+}
+
+function signSession(payload: string): string {
+  const sig = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('hex');
+  return `${payload}.${sig}`;
+}
+
+function verifySession(cookie: string): string | null {
+  const dotIdx = cookie.lastIndexOf('.');
+  if (dotIdx < 1) return null;
+  const payload = cookie.slice(0, dotIdx);
+  const sig = cookie.slice(dotIdx + 1);
+  const expected = crypto.createHmac('sha256', sessionSecret()).update(payload).digest('hex');
+  if (!crypto.timingSafeEqual(Buffer.from(sig, 'hex'), Buffer.from(expected, 'hex'))) return null;
+  // payload = "user:<username>:<expiresEpoch>"
+  const parts = payload.split(':');
+  if (parts.length < 3) return null;
+  const expires = parseInt(parts[parts.length - 1], 10);
+  if (Date.now() / 1000 > expires) return null;
+  return parts[1]; // username
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  if (!header) return {};
+  const out: Record<string, string> = {};
+  for (const pair of header.split(';')) {
+    const eq = pair.indexOf('=');
+    if (eq < 1) continue;
+    out[pair.slice(0, eq).trim()] = decodeURIComponent(pair.slice(eq + 1).trim());
+  }
+  return out;
+}
+
+/** Constant-time string comparison that doesn't throw on length mismatch */
+function safeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf-8'), Buffer.from(b, 'utf-8'));
+}
+
+/** Detect if the request arrived over HTTPS (direct or behind a proxy) */
+function isSecureRequest(c: any): boolean {
+  // Direct HTTPS
+  if (new URL(c.req.url).protocol === 'https:') return true;
+  // Behind Cloudflare, nginx, or other reverse proxy
+  if (c.req.header('x-forwarded-proto') === 'https') return true;
+  if (c.req.header('cf-visitor')?.includes('"https"')) return true;
+  return false;
+}
+
+/** Build Set-Cookie header value with correct flags for the request context */
+function sessionCookieHeader(value: string, maxAge: number, c: any): string {
+  let cookie = `${SESSION_COOKIE}=${encodeURIComponent(value)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+  if (isSecureRequest(c)) cookie += '; Secure';
+  return cookie;
+}
+
+/** Check if basic auth credentials are configured */
+function basicAuthEnabled(): boolean {
+  return !!(DASHBOARD_USER && DASHBOARD_PASSWORD);
+}
+
+/** Validate a session cookie and return the username, or null */
+function authenticateViaCookie(c: any): string | null {
+  const cookies = parseCookies(c.req.header('cookie'));
+  const sessionVal = cookies[SESSION_COOKIE];
+  if (!sessionVal) return null;
+  return verifySession(sessionVal);
+}
+
 /**
  * Build the dashboard Hono app without binding it to a port. Exported for
  * contract tests so the route surface can be exercised via `app.request()`
@@ -268,18 +349,41 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
   // catch-all unless an earlier route matched. Legacy HTML routes that
   // DO embed the token (warroom?mode=picker|voice, /warroom/text,
   // / under DASHBOARD_LEGACY=true) call requireToken() inline.
+  //
+  // Auth accepts THREE methods (first match wins):
+  //   1. ?token= query param (original method, for Telegram deep links)
+  //   2. Session cookie from /api/auth/login (browser login)
+  //   3. Authorization: Bearer <token> header (API clients)
   app.use('*', async (c, next) => {
-    const path = new URL(c.req.url).pathname;
+    const reqPath = new URL(c.req.url).pathname;
     // Only gate the API surface. Static and HTML pass through.
-    if (!path.startsWith('/api/')) {
+    if (!reqPath.startsWith('/api/')) {
       await next();
       return;
     }
-    const token = c.req.query('token');
-    if (!DASHBOARD_TOKEN || !token || token !== DASHBOARD_TOKEN) {
-      return c.json({ error: 'Unauthorized' }, 401);
+    // Auth endpoints are public
+    if (reqPath === '/api/auth/login' || reqPath === '/api/auth/status') {
+      await next();
+      return;
     }
-    await next();
+    // Method 1: query param token
+    const token = c.req.query('token');
+    if (DASHBOARD_TOKEN && token && token === DASHBOARD_TOKEN) {
+      await next();
+      return;
+    }
+    // Method 2: session cookie
+    if (authenticateViaCookie(c)) {
+      await next();
+      return;
+    }
+    // Method 3: Bearer token header
+    const authHeader = c.req.header('authorization') || '';
+    if (DASHBOARD_TOKEN && authHeader.startsWith('Bearer ') && authHeader.slice(7) === DASHBOARD_TOKEN) {
+      await next();
+      return;
+    }
+    return c.json({ error: 'Unauthorized' }, 401);
   });
 
   // Inline token check for handlers that USED to rely on the global
@@ -287,11 +391,70 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
   // by legacy fallbacks that DO embed the token in the page source.
   function requireToken(c: any): Response | null {
     const token = c.req.query('token');
-    if (!DASHBOARD_TOKEN || !token || token !== DASHBOARD_TOKEN) {
-      return c.json({ error: 'Unauthorized' }, 401) as Response;
-    }
-    return null;
+    if (DASHBOARD_TOKEN && token && token === DASHBOARD_TOKEN) return null;
+    if (authenticateViaCookie(c)) return null;
+    const authHeader = c.req.header('authorization') || '';
+    if (DASHBOARD_TOKEN && authHeader.startsWith('Bearer ') && authHeader.slice(7) === DASHBOARD_TOKEN) return null;
+    return c.json({ error: 'Unauthorized' }, 401) as Response;
   }
+
+  // ── Auth endpoints ──────────────────────────────────────────────────────────
+
+  // POST /api/auth/login — validate username + password, set session cookie
+  app.post('/api/auth/login', async (c) => {
+    if (!basicAuthEnabled()) {
+      return c.json({ error: 'Basic auth not configured. Set DASHBOARD_USER and DASHBOARD_PASSWORD in .env' }, 400);
+    }
+    let body: { username?: string; password?: string };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    const { username, password } = body;
+    if (!username || !password) {
+      return c.json({ error: 'username and password required' }, 400);
+    }
+    // Constant-time comparison for both fields
+    const userOk = safeEqual(username, DASHBOARD_USER);
+    const passOk = safeEqual(password, DASHBOARD_PASSWORD);
+    if (!userOk || !passOk) {
+      logger.warn({ username }, 'Dashboard login failed');
+      return c.json({ error: 'Invalid credentials' }, 401);
+    }
+    // Issue signed session cookie
+    const expires = Math.floor(Date.now() / 1000) + SESSION_MAX_AGE;
+    const payload = `user:${username}:${expires}`;
+    const cookie = signSession(payload);
+    c.header('Set-Cookie', sessionCookieHeader(cookie, SESSION_MAX_AGE, c));
+    logger.info({ username }, 'Dashboard login successful');
+    return c.json({ ok: true, username });
+  });
+
+  // POST /api/auth/logout — clear session cookie
+  app.post('/api/auth/logout', async (c) => {
+    c.header('Set-Cookie', sessionCookieHeader('', 0, c));
+    return c.json({ ok: true });
+  });
+
+  // GET /api/auth/status — check if user is authenticated and how
+  app.get('/api/auth/status', async (c) => {
+    // Check token
+    const token = c.req.query('token');
+    if (DASHBOARD_TOKEN && token && token === DASHBOARD_TOKEN) {
+      return c.json({ authenticated: true, method: 'token' });
+    }
+    // Check cookie
+    const user = authenticateViaCookie(c);
+    if (user) {
+      return c.json({ authenticated: true, method: 'cookie', username: user });
+    }
+    // Check bearer
+    const authHeader = c.req.header('authorization') || '';
+    if (DASHBOARD_TOKEN && authHeader.startsWith('Bearer ') && authHeader.slice(7) === DASHBOARD_TOKEN) {
+      return c.json({ authenticated: true, method: 'bearer' });
+    }
+    return c.json({
+      authenticated: false,
+      loginEnabled: basicAuthEnabled(),
+    });
+  });
 
   // Mutation kill-switch middleware. When DASHBOARD_MUTATIONS_ENABLED is
   // off, every non-GET request returns 503 — the runbook's promise is
@@ -300,7 +463,8 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
   // diagnose. This MUST run before route handlers so the per-route checks
   // I scattered earlier (now removed) can't be the only line of defense.
   const mutationReadonlyExempt = new Set<string>([
-    // Add safe-recovery POST endpoints here if needed; none today.
+    '/api/auth/login',
+    '/api/auth/logout',
   ]);
   app.use('*', async (c, next) => {
     const method = c.req.method;

@@ -16,6 +16,8 @@ const envConfig = readEnvFile([
   'DASHBOARD_PORT',
   'DASHBOARD_TOKEN',
   'DASHBOARD_URL',
+  'DASHBOARD_USER',
+  'DASHBOARD_PASSWORD',
   'CLAUDECLAW_CONFIG',
   'DB_ENCRYPTION_KEY',
   'GOOGLE_API_KEY',
@@ -168,6 +170,10 @@ export const DASHBOARD_TOKEN =
   process.env.DASHBOARD_TOKEN || envConfig.DASHBOARD_TOKEN || '';
 export const DASHBOARD_URL =
   process.env.DASHBOARD_URL || envConfig.DASHBOARD_URL || '';
+export const DASHBOARD_USER =
+  process.env.DASHBOARD_USER || envConfig.DASHBOARD_USER || '';
+export const DASHBOARD_PASSWORD =
+  process.env.DASHBOARD_PASSWORD || envConfig.DASHBOARD_PASSWORD || '';
 
 // Database encryption key (SQLCipher). Required for encrypted database access.
 export const DB_ENCRYPTION_KEY =

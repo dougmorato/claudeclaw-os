@@ -23,7 +23,10 @@ if (cachedChatId) {
 export const dashboardToken = cachedToken;
 export const chatId = cachedChatId;
 
+// When a token is present, append it as a query param (legacy/Telegram flow).
+// When no token, rely on the session cookie set by /api/auth/login.
 function withToken(path: string): string {
+  if (!dashboardToken) return path;
   const sep = path.includes('?') ? '&' : '?';
   return `${path}${sep}token=${encodeURIComponent(dashboardToken)}`;
 }
@@ -103,4 +106,26 @@ const BACKEND_ORIGIN = (import.meta as any).env?.DEV ? 'http://localhost:3141' :
 
 export function legacyUrl(path: string): string {
   return BACKEND_ORIGIN + path;
+}
+
+// ── Auth helpers ──────────────────────────────────────────────────────────────
+
+export interface AuthStatus {
+  authenticated: boolean;
+  method?: 'token' | 'cookie' | 'bearer';
+  username?: string;
+  loginEnabled?: boolean;
+}
+
+export async function checkAuthStatus(): Promise<AuthStatus> {
+  try {
+    const res = await fetch(withToken('/api/auth/status'), { credentials: 'same-origin' });
+    return await res.json();
+  } catch {
+    return { authenticated: false };
+  }
+}
+
+export async function logout(): Promise<void> {
+  await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
 }
