@@ -7,6 +7,7 @@ import fs from 'fs';
 import path from 'path';
 import { AGENT_ID, ALLOWED_CHAT_ID, DASHBOARD_PORT, DASHBOARD_TOKEN, DASHBOARD_URL, PROJECT_ROOT, STORE_DIR, WHATSAPP_ENABLED, SLACK_USER_TOKEN, CONTEXT_LIMIT, agentDefaultModel, CLAUDECLAW_CONFIG } from './config.js';
 import crypto from 'crypto';
+import { listProvidersWithStatus, listProviderModels, getProvider } from './providers/index.js';
 import {
   getAllScheduledTasks,
   deleteScheduledTask,
@@ -68,7 +69,7 @@ import {
 import { computeNextRun } from './scheduler.js';
 import { generateContent, parseJsonResponse } from './gemini.js';
 import { getSecurityStatus } from './security.js';
-import { AGENT_ID_RE, agentExists, listAgentIds, loadAgentConfig, resolveAgentDir, setAgentModel } from './agent-config.js';
+import { AGENT_ID_RE, agentExists, listAgentIds, loadAgentConfig, resolveAgentDir, setAgentModel, setAgentProvider } from './agent-config.js';
 import {
   resolveAgentAvatar,
   avatarEtag,
@@ -1888,6 +1889,7 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
           name: config.name,
           description: config.description,
           model: mainOverride ?? config.model ?? 'claude-opus-4-6',
+          provider: config.provider ?? 'claude',
           running,
           todayTurns: stats.todayTurns,
           todayCost: stats.todayCost,
@@ -1897,7 +1899,7 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
           avatar_etag: avatarEtagForId(id),
         };
       } catch {
-        return { id, name: id, description: '', model: 'unknown', running: false, todayTurns: 0, todayCost: 0, avatar_etag: avatarEtagForId(id) };
+        return { id, name: id, description: '', model: 'unknown', provider: 'claude', running: false, todayTurns: 0, todayCost: 0, avatar_etag: avatarEtagForId(id) };
       }
     });
 
@@ -1912,7 +1914,7 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
     }
     const mainStats = getAgentTokenStats('main');
     const allAgents = [
-      { id: 'main', name: 'Main', description: 'Primary ClaudeClaw bot', model: getMainModelOverride() ?? 'claude-opus-4-6', running: mainRunning, todayTurns: mainStats.todayTurns, todayCost: mainStats.todayCost, avatar_etag: avatarEtagForId('main') },
+      { id: 'main', name: 'Main', description: 'Primary ClaudeClaw bot', model: getMainModelOverride() ?? 'claude-opus-4-6', provider: 'claude', running: mainRunning, todayTurns: mainStats.todayTurns, todayCost: mainStats.todayCost, avatar_etag: avatarEtagForId('main') },
       ...agents,
     ];
 
@@ -1952,9 +1954,6 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
     const model = body?.model?.trim();
     if (!model) return c.json({ error: 'model required' }, 400);
 
-    const validModels = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-haiku-4-5'];
-    if (!validModels.includes(model)) return c.json({ error: `Invalid model` }, 400);
-
     const agentIds = listAgentIds();
     const updated: string[] = [];
     const restartRequired: string[] = [];
@@ -1977,9 +1976,6 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
     const model = body?.model?.trim();
     if (!model) return c.json({ error: 'model required' }, 400);
 
-    const validModels = ['claude-opus-4-6', 'claude-sonnet-4-6', 'claude-sonnet-4-5', 'claude-haiku-4-5'];
-    if (!validModels.includes(model)) return c.json({ error: `Invalid model. Valid: ${validModels.join(', ')}` }, 400);
-
     try {
       if (agentId === 'main') {
         // Main applies in-memory immediately — no restart needed.
@@ -1996,6 +1992,53 @@ export function buildDashboardApp(botApi?: Api<RawApi>): Hono {
       return c.json({ ok: true, agent: agentId, model, restartRequired: true });
     } catch (err) {
       return c.json({ error: 'Failed to update model' }, 500);
+    }
+  });
+
+  // ── Provider endpoints ──────────────────────────────────────────────────
+
+  // List all providers with status
+  app.get('/api/providers', async (c) => {
+    const providers = await listProvidersWithStatus();
+    return c.json({ providers });
+  });
+
+  // List models for a specific provider
+  app.get('/api/providers/:type/models', async (c) => {
+    const type = c.req.param('type');
+    const provider = getProvider(type);
+    if (!provider) return c.json({ error: `Unknown provider: ${type}` }, 404);
+    const models = await listProviderModels(type);
+    return c.json({ models });
+  });
+
+  // Test provider connection
+  app.post('/api/providers/:type/test', async (c) => {
+    const type = c.req.param('type');
+    const provider = getProvider(type);
+    if (!provider) return c.json({ error: `Unknown provider: ${type}` }, 404);
+    const status = await provider.checkStatus();
+    return c.json(status);
+  });
+
+  // Update agent provider
+  app.patch('/api/agents/:id/provider', async (c) => {
+    const agentId = c.req.param('id');
+    const body = await c.req.json<{ provider?: string }>();
+    const provider = body?.provider?.trim();
+    if (!provider) return c.json({ error: 'provider required' }, 400);
+
+    const p = getProvider(provider);
+    if (!p) return c.json({ error: `Unknown provider: ${provider}` }, 400);
+
+    try {
+      if (agentId === 'main') {
+        return c.json({ error: 'Cannot change main agent provider at runtime' }, 400);
+      }
+      setAgentProvider(agentId, provider);
+      return c.json({ ok: true, agent: agentId, provider, restartRequired: true });
+    } catch (err) {
+      return c.json({ error: 'Failed to update provider' }, 500);
     }
   });
 

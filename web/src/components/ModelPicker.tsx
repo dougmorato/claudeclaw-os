@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ChevronDown, Check } from 'lucide-preact';
+import { apiGet } from '@/lib/api';
 
-const MODELS = [
+const DEFAULT_MODELS = [
   { id: 'claude-opus-4-6', label: 'Opus 4.6' },
   { id: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
   { id: 'claude-sonnet-4-5', label: 'Sonnet 4.5' },
@@ -13,12 +14,26 @@ interface Props {
   onSelect: (model: string) => void;
   disabled?: boolean;
   size?: 'sm' | 'md';
+  /** Provider type — fetches models dynamically when set */
+  provider?: string;
 }
 
-export function ModelPicker({ value, onSelect, disabled, size = 'sm' }: Props) {
+export function ModelPicker({ value, onSelect, disabled, size = 'sm', provider }: Props) {
   const [open, setOpen] = useState(false);
+  const [models, setModels] = useState(DEFAULT_MODELS);
   const ref = useRef<HTMLDivElement>(null);
-  const current = MODELS.find((m) => m.id === value);
+  const current = models.find((m) => m.id === value);
+
+  // Fetch models when provider changes
+  useEffect(() => {
+    if (!provider) { setModels(DEFAULT_MODELS); return; }
+    apiGet<{ models: Array<{ id: string; label: string }> }>(`/api/providers/${provider}/models`)
+      .then((data) => {
+        if (data.models?.length) setModels(data.models);
+        else setModels(DEFAULT_MODELS);
+      })
+      .catch(() => setModels(DEFAULT_MODELS));
+  }, [provider]);
 
   useEffect(() => {
     if (!open) return;
@@ -58,7 +73,7 @@ export function ModelPicker({ value, onSelect, disabled, size = 'sm' }: Props) {
           class="absolute top-full left-0 mt-1 z-30 bg-[var(--color-card)] border border-[var(--color-border)] rounded-lg shadow-2xl overflow-hidden min-w-[140px]"
           onClick={(e) => e.stopPropagation()}
         >
-          {MODELS.map((m) => (
+          {models.map((m) => (
             <button
               key={m.id}
               type="button"

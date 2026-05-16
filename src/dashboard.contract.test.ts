@@ -423,13 +423,13 @@ describe('PATCH /api/agents/:id/model', () => {
     expect(res.status).toBe(400);
   });
 
-  it('rejects invalid model with 400', async () => {
+  it('accepts any model string (provider-agnostic)', async () => {
     const res = await app.request('/api/agents/main/model' + Q, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ model: 'gpt-5' }),
     });
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(200);
   });
 
   it('main response includes restartRequired: false', async () => {

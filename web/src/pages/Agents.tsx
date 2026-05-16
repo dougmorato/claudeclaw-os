@@ -6,6 +6,7 @@ import { Pill, StatusDot } from '@/components/Pill';
 import { PageState } from '@/components/PageState';
 import { Modal } from '@/components/Modal';
 import { ModelPicker } from '@/components/ModelPicker';
+import { ProviderPicker } from '@/components/ProviderPicker';
 import { AgentAvatar } from '@/components/AgentAvatar';
 import { AgentDetail } from '@/components/AgentDetail';
 import { AgentSuggestionBadge, AgentSuggestionModal, useAgentSuggestions, type AgentSuggestion } from '@/components/AgentSuggestions';
@@ -21,6 +22,7 @@ interface Agent {
   name: string;
   description: string;
   model: string;
+  provider: string;
   running: boolean;
   todayTurns: number;
   todayCost: number;
@@ -259,6 +261,34 @@ function AgentCard({ agent, onChange, onOpen, suggestions, onOpenSuggestion }: {
     } finally { setBusy(null); }
   }
 
+  async function setProvider(provider: string) {
+    if (isMain) {
+      pushToast({ tone: 'error', title: 'Cannot change main provider', description: 'Main agent provider is set via configuration.', durationMs: 4000 });
+      return;
+    }
+    setBusy('provider');
+    try {
+      await apiPatch(`/api/agents/${agent.id}/provider`, { provider });
+      pushToast({
+        tone: 'warn',
+        title: agent.id + ' needs a restart',
+        description: `Provider is now ${provider}. Restart to apply.`,
+        durationMs: 0,
+        action: {
+          label: 'Restart now',
+          run: async () => {
+            await apiPost(`/api/agents/${agent.id}/restart`);
+            pushToast({ tone: 'success', title: agent.id + ' restarting' });
+            setTimeout(onChange, 2500);
+          },
+        },
+      });
+      onChange();
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Provider change failed', description: err?.message || String(err), durationMs: 6000 });
+    } finally { setBusy(null); }
+  }
+
   const isMain = agent.id === 'main';
 
   return (
@@ -289,7 +319,8 @@ function AgentCard({ agent, onChange, onOpen, suggestions, onOpenSuggestion }: {
       )}
 
       <div class="flex items-center gap-2 mb-3 flex-wrap" onClick={(e) => e.stopPropagation()}>
-        <ModelPicker value={agent.model} onSelect={setModel} disabled={busy === 'model'} />
+        <ProviderPicker value={agent.provider || 'claude'} onSelect={setProvider} disabled={busy === 'provider' || isMain} />
+        <ModelPicker value={agent.model} onSelect={setModel} disabled={busy === 'model'} provider={agent.provider} />
         {agent.running ? <Pill tone="done">running</Pill> : <Pill tone="cancelled">offline</Pill>}
       </div>
 
@@ -377,6 +408,7 @@ function CreateAgentWizard({ open, onClose, onCreated, prefill }: CreateAgentWiz
   const [nameTouched, setNameTouched] = useState(false);
   const [description, setDescription] = useState('');
   const [model, setModel] = useState('claude-sonnet-4-6');
+  const [provider, setProvider] = useState('claude');
   const [template, setTemplate] = useState('');
   const [botToken, setBotToken] = useState('');
   const [createdId, setCreatedId] = useState<string | null>(null);
@@ -403,7 +435,7 @@ function CreateAgentWizard({ open, onClose, onCreated, prefill }: CreateAgentWiz
   // Reset on close.
   function close() {
     setStep(1); setId(''); setName(''); setNameTouched(false); setDescription('');
-    setModel('claude-sonnet-4-6'); setTemplate(''); setBotToken('');
+    setModel('claude-sonnet-4-6'); setProvider('claude'); setTemplate(''); setBotToken('');
     setCreatedId(null); setCreatedSummary(null); setError(null);
     onClose();
   }
@@ -442,7 +474,7 @@ function CreateAgentWizard({ open, onClose, onCreated, prefill }: CreateAgentWiz
     setCreating(true); setError(null);
     try {
       const res = await apiPost<any>('/api/agents/create', {
-        id, name, description, model, template, botToken,
+        id, name, description, model, provider, template, botToken,
       });
       setCreatedId(res.agentId);
       setCreatedSummary({ envKey: res.envKey, agentDir: res.agentDir });
@@ -575,18 +607,16 @@ function CreateAgentWizard({ open, onClose, onCreated, prefill }: CreateAgentWiz
             />
           </Field>
 
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-3 gap-3">
+            <Field label="Provider">
+              <div class="pt-1">
+                <ProviderPicker value={provider} onSelect={setProvider} />
+              </div>
+            </Field>
             <Field label="Model">
-              <select
-                value={model}
-                onChange={(e) => setModel((e.target as HTMLSelectElement).value)}
-                class="w-full bg-[var(--color-elevated)] border border-[var(--color-border)] rounded px-2.5 py-1.5 text-[12.5px] text-[var(--color-text)] outline-none focus:border-[var(--color-accent)]"
-              >
-                <option value="claude-opus-4-6">Opus 4.6</option>
-                <option value="claude-sonnet-4-6">Sonnet 4.6</option>
-                <option value="claude-sonnet-4-5">Sonnet 4.5</option>
-                <option value="claude-haiku-4-5">Haiku 4.5</option>
-              </select>
+              <div class="pt-1">
+                <ModelPicker value={model} onSelect={setModel} provider={provider} size="md" />
+              </div>
             </Field>
             <Field label="Template">
               <select

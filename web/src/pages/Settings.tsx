@@ -1,10 +1,10 @@
-import { useState } from 'preact/hooks';
+import { useState, useEffect } from 'preact/hooks';
 import { Check, Pipette, RotateCcw } from 'lucide-preact';
 import { PageHeader } from '@/components/PageHeader';
 import { PageState } from '@/components/PageState';
 import { Toggle } from '@/components/Toggle';
 import { useFetch } from '@/lib/useFetch';
-import { apiPost } from '@/lib/api';
+import { apiPost, apiGet } from '@/lib/api';
 import { pushToast } from '@/lib/toasts';
 import {
   theme, themeMeta, setTheme, type ThemeName,
@@ -145,6 +145,8 @@ export function Settings() {
               })}
             </div>
           </Section>
+
+          <ProviderSettings />
 
           <Section title="Read-only" subtitle="Settings that need an .env edit + restart to change.">
             <Card>
@@ -454,6 +456,98 @@ function ReadOnlyRow({ label, value }: { label: string; value: string }) {
     <div class="flex items-center justify-between py-1.5">
       <span class="text-[13px] text-[var(--color-text-muted)]">{label}</span>
       <span class="font-mono text-[12.5px] text-[var(--color-text)] tabular-nums">{value}</span>
+    </div>
+  );
+}
+
+// ── Provider settings ──────────────────────────────────────────────────
+
+interface ProviderInfo {
+  type: string;
+  label: string;
+  category: 'subscription' | 'api';
+  description: string;
+  apiKeyEnvVar?: string;
+  status: { available: boolean; message: string };
+}
+
+function ProviderSettings() {
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [testing, setTesting] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiGet<{ providers: ProviderInfo[] }>('/api/providers')
+      .then((data) => setProviders(data.providers || []))
+      .catch(() => {});
+  }, []);
+
+  async function testProvider(type: string) {
+    setTesting(type);
+    try {
+      const res = await apiPost<{ available: boolean; message: string }>(`/api/providers/${type}/test`);
+      setProviders((prev) => prev.map((p) =>
+        p.type === type ? { ...p, status: res } : p
+      ));
+      pushToast({
+        tone: res.available ? 'success' : 'error',
+        title: res.available ? 'Connected' : 'Not available',
+        description: res.message,
+      });
+    } catch (err: any) {
+      pushToast({ tone: 'error', title: 'Test failed', description: err?.message || String(err) });
+    } finally { setTesting(null); }
+  }
+
+  const subscription = providers.filter((p) => p.category === 'subscription');
+  const api = providers.filter((p) => p.category === 'api');
+
+  if (!providers.length) return null;
+
+  return (
+    <Section
+      title="Providers"
+      subtitle="AI model providers available for agent execution. CLI providers use their own auth. API providers require keys in .env."
+    >
+      <Card>
+        <div class="text-[10px] uppercase tracking-wider text-[var(--color-text-faint)] mb-2">
+          Subscription / CLI
+        </div>
+        {subscription.map((p) => (
+          <ProviderRow key={p.type} provider={p} testing={testing === p.type} onTest={() => testProvider(p.type)} />
+        ))}
+        <Divider />
+        <div class="text-[10px] uppercase tracking-wider text-[var(--color-text-faint)] mb-2 mt-2">
+          API Key
+        </div>
+        {api.map((p) => (
+          <ProviderRow key={p.type} provider={p} testing={testing === p.type} onTest={() => testProvider(p.type)} />
+        ))}
+      </Card>
+    </Section>
+  );
+}
+
+function ProviderRow({ provider, testing, onTest }: { provider: ProviderInfo; testing: boolean; onTest: () => void }) {
+  return (
+    <div class="flex items-center justify-between py-1.5 gap-3">
+      <div class="flex items-center gap-2 min-w-0">
+        <span class={`w-2 h-2 rounded-full flex-shrink-0 ${provider.status.available ? 'bg-green-400' : 'bg-gray-500'}`} />
+        <div class="min-w-0">
+          <div class="text-[13px] text-[var(--color-text)] truncate">{provider.label}</div>
+          <div class="text-[10px] text-[var(--color-text-faint)] truncate">{provider.description}</div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 flex-shrink-0">
+        <span class="text-[10px] text-[var(--color-text-muted)] max-w-[150px] truncate">{provider.status.message}</span>
+        <button
+          type="button"
+          onClick={onTest}
+          disabled={testing}
+          class="text-[10px] px-2 py-0.5 rounded border border-[var(--color-border)] text-[var(--color-text-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-border-strong)] transition-colors disabled:opacity-50"
+        >
+          {testing ? '...' : 'Test'}
+        </button>
+      </div>
     </div>
   );
 }
